@@ -48,7 +48,140 @@ async function loadBankHolidays(){
 let name='Traveller',email='',fileTarget=null,cloudUser=null,client=null,writeQueue=Promise.resolve(),loadingUser=false;
 const cfg=window.WAYMARK_CONFIG||{};
 const configured=Boolean(cfg.supabaseUrl&&cfg.supabasePublishableKey&&!cfg.supabaseUrl.includes('YOUR_'));
-const stateChip=()=>{const e=$('.local-chip');if(e)e.textContent=cloudUser?'● Private cloud sync':'● Sign in required'};
+let state=null, ready=false, busy=false, failed=false, verified=false
+const storageKey=id=>'waymark-phone:'+id
+const authKey=configured?"sb-"+new URL(cfg.supabaseUrl).hostname.split(".")[0]+"-auth-token":""
+function persist(){
+  if(!state.local)return
+  try{
+    localStorage.setItem(storageKey(state.id),JSON.stringify(state))
+    failed=false
+  }catch{
+    failed=true
+    alert('Phone storage unavailable. Keep this window open until synced.')
+  }
+}
+function stateChip(){
+  if(!state)return
+  const online=navigator.onLine
+  const label=state.remote?'Conflict · sync paused':state.dirty?
+    (state.local&&!failed?'Saved on phone · pending sync':'Unsynced · keep open'):
+    (online&&verified?'Synced':'Last synced copy')
+  $('.local-chip').textContent=online?'Online':'Offline'
+  $('#flight span').textContent=[label,state.local?(failed?'Phone copy failed':ready?'Ready offline':'Offline setup incomplete'):'No phone copy','Documents online only'].join(' · ')
+  $('#phone').textContent=state.local?'Remove phone copy':'Make trips available offline'
+  $('#phone').disabled=state.local?state.dirty:(!ready||!verified||!online)
+  $('#review').style.display=state.remote?"":"none"
+}
+$('#phone').onclick=()=>{
+  if(state.local){
+    localStorage.removeItem(storageKey(state.id))
+    state.local=false
+  }else{
+    if(!confirm('Save all trips, notes and document names on this device? Anyone with access to this browser can read them. Files stay online.'))return
+    state.local=true
+    persist()
+    navigator.storage?.persist?.().catch(()=>{})
+  }
+  stateChip()
+}
+$('#review').onclick=()=>{
+  const s=state, other=s.remote
+  modal('Another device changed your trips',`<p>Compare and copy any details first. Your choice replaces the entire other trip list.</p>
+    <details><summary>This device</summary><pre style="white-space:pre-wrap">${escapeHTML(JSON.stringify(trips,null,2))}</pre></details>
+    <details><summary>Cloud</summary><pre style="white-space:pre-wrap">${escapeHTML(JSON.stringify(other.trips,null,2))}</pre></details>
+    <button class="btn ghost" id="use-cloud">Use cloud</button> <button class="btn primary" id="use-phone">Use this device</button>`)
+  for(const local of [true,false])$(local?'#use-phone':'#use-cloud').onclick=()=>{
+    if(s!==state||!confirm(local?'Replace all cloud trips with this copy?':'Discard all pending changes on this device?'))return
+    s.base=other.updated_at
+    s.remote=null
+    if(!local){s.dirty=false;s.trips=trips=other.trips;currentTrip=null;render()}
+    closeModal();persist();stateChip();sync()
+  }
+}
+async function readCloud(id){
+  const {data,error}=await client.from('waymark_workspaces').select('trips,updated_at').eq('user_id',id).maybeSingle()
+  if(error)throw error
+  return data||{trips:[],updated_at:null}
+}
+async function sync(){
+  const s=state
+  if(!s||busy||!verified||!navigator.onLine||!s.dirty||s.remote)return
+  busy=true
+  try{
+    while(s===state&&s.dirty&&navigator.onLine){
+      const snapshot=structuredClone(trips), stamp=new Date(Math.max(Date.now(),Date.parse(s.base||0)+1)).toISOString()
+      const table=client.from('waymark_workspaces')
+      const values={trips:snapshot,updated_at:stamp}
+      const query=s.base?table.update(values).eq('user_id',s.id).eq('updated_at',s.base):table.insert({...values,user_id:s.id})
+      const {data,error}=await query.select('updated_at').maybeSingle()
+      if(error&&error.code!=='23505')throw error
+      if(s!==state)return
+      if(!data){
+        const remote=await readCloud(s.id)
+        if(s!==state)return
+        s.remote=remote
+        persist()
+        break
+      }
+      s.base=data.updated_at
+      s.dirty=JSON.stringify(snapshot)!==JSON.stringify(trips)
+      persist()
+    }
+  }catch{toast('Sync pending. Will retry when connected.')}
+  finally{busy=false;stateChip()}
+}
+function save(){
+  if(!state)throw Error('Sign in required')
+  state.trips=trips
+  state.dirty=true
+  persist();stateChip()
+  writeQueue=sync()
+  return state.local&&!failed?Promise.resolve():writeQueue
+}
+function restore(){
+  try{
+    const user=JSON.parse(localStorage.getItem(authKey))?.user
+    const saved=user&&JSON.parse(localStorage.getItem(storageKey(user.id)))
+    if(saved?.id&&saved.id===user.id){
+      state=saved;trips=state.trips;cloudUser=user
+      name=user.email?.split('@')[0]||'Traveller'
+      showApp();stateChip()
+    }
+  }catch{}
+}
+async function startSession(user){
+  if(loadingUser||verified&&state?.id===user.id)return
+  loadingUser=true
+  if(state?.id!==user.id){
+    verified=false;state=null;trips=[];currentTrip=null;closeModal();$('#app').classList.add('hidden')
+  }
+  cloudUser=user;name=user.user_metadata?.full_name||user.email?.split('@')[0]||'Traveller';email=user.email||''
+  try{
+    const local=state||JSON.parse(localStorage.getItem(storageKey(user.id)))
+    const row=local?.dirty?null:await readCloud(user.id)
+    if(cloudUser!==user)return
+    verified=true
+    if(local?.dirty){state=local;trips=state.trips;showApp();stateChip();sync();return}
+    trips=row.trips
+    state={id:user.id,trips,local:!!local,base:row.updated_at,dirty:false}
+    const changed=trips.reduce((prev,t)=>{
+      const a=preserveJourneySections(t),b=expandTripDates(t),c=consolidateStepTasks(t)
+      return prev||a||b||c
+    },false)
+    persist();showApp();stateChip()
+    if(changed)save()
+  }catch{
+    $('#auth-message').textContent='Could not load private workspace. Check connection.'
+  }finally{loadingUser=false}
+}
+function reconnect(){
+  stateChip()
+  if(!navigator.onLine)return
+  if(!client)boot()
+  else if(!verified&&cloudUser)startSession(cloudUser)
+  else sync()
+}
 async function boot(){
   loadBankHolidays();
   if(!configured){$('#auth-message').textContent='Cloud setup required: configure a dedicated Supabase project first. See README.';$('#auth-submit').disabled=true;return}
@@ -57,7 +190,7 @@ async function boot(){
     client=sdk.createClient(cfg.supabaseUrl,cfg.supabasePublishableKey,{auth:{autoRefreshToken:true,persistSession:true,detectSessionInUrl:true}});
     client.auth.onAuthStateChange((event,session)=>{
       if(event==='PASSWORD_RECOVERY'){queueMicrotask(()=>showPasswordRecovery());}
-      if(event==='SIGNED_OUT') {cloudUser=null;trips=[];currentTrip=null;$('#app').classList.add('hidden');$('#auth').classList.remove('hidden');stateChip()}
+      if(event==='SIGNED_OUT') {state=null;verified=false;closeModal();$('#content').replaceChildren();cloudUser=null;trips=[];currentTrip=null;$('#app').classList.add('hidden');$('#auth').classList.remove('hidden');stateChip()}
       else if(session?.user&&(event==='SIGNED_IN'||event==='INITIAL_SESSION'||event==='USER_UPDATED')){
         queueMicrotask(()=>startSession(session.user));
       }
@@ -65,29 +198,6 @@ async function boot(){
     const {data,error}=await client.auth.getUser();if(error&&error.name!=='AuthSessionMissingError')console.warn('Auth:',error.message);
     if(data?.user)await startSession(data.user)
   }catch(e){$('#auth-message').textContent='Unable to load authentication. Check the configuration or your internet connection.';console.error(e)}
-}
-async function startSession(user){
-  if(loadingUser||cloudUser?.id===user.id)return;
-  loadingUser=true;cloudUser=user;name=user.user_metadata?.full_name||user.email?.split('@')[0]||'Traveller';email=user.email||'';
-  try{const {data,error}=await client.from('waymark_workspaces').select('trips').eq('user_id',user.id).maybeSingle();if(error)throw error;
-    trips=Array.isArray(data?.trips)?data.trips:[];
-    // Keep legacy outbound/return labels stable before extending the trip date range.
-    const needsSync=trips.reduce((changed,t)=>{const classified=preserveJourneySections(t);const extended=expandTripDates(t);const consolidated=consolidateStepTasks(t);return changed||classified||extended||consolidated},false);
-    currentTrip=null;currentLeg=null;view='overview';showApp();stateChip();
-    if(needsSync)await save();
-  }catch(e){cloudUser=null;$('#auth-message').textContent='Could not load private workspace: '+e.message;$('#app').classList.add('hidden');$('#auth').classList.remove('hidden')}
-  finally{loadingUser=false}
-}
-function save(){
-  if(!cloudUser||!client)return Promise.reject(Error('Not signed in'));
-  const owner=cloudUser.id,snapshot=structuredClone(trips);
-  writeQueue=writeQueue.catch(()=>{}).then(async()=>{
-    if(!cloudUser||cloudUser.id!==owner)throw Error('Session changed before saving');
-    const {error}=await client.from('waymark_workspaces').upsert({user_id:owner,trips:snapshot,updated_at:new Date().toISOString()},{onConflict:'user_id'});
-    if(error)throw error;
-  });
-  writeQueue.catch(e=>{console.error('Sync error',e);toast('Could not sync changes. Please check connection.')});
-  return writeQueue;
 }
 function toast(s){$('#toast').textContent=s;$('#toast').classList.remove('hidden');clearTimeout(window.__toast);window.__toast=setTimeout(()=>$('#toast').classList.add('hidden'),2700)}
 function modal(title,content){$('#modal-title').textContent=title;$('#modal-content').innerHTML=content;$('#modal-overlay').classList.remove('hidden')};function closeModal(){$('#modal-overlay').classList.add('hidden')}
@@ -114,7 +224,7 @@ $('#auth-form').onsubmit=async e=>{
   finally{$('#auth-submit').disabled=false}
 };
 function showApp(){$('#auth').classList.add('hidden');$('#app').classList.remove('hidden');$('#avatar').textContent=name[0].toUpperCase();$('#profile-name').textContent=name;render()}
-$('#logout').onclick=async()=>{try{await writeQueue;const {error}=await client.auth.signOut();if(error)throw error}catch(e){toast('Sign out failed: '+e.message)}};
+$('#logout').onclick=async()=>{if(state?.dirty||!client||!navigator.onLine)return toast('Connect and sync before signing out');localStorage.removeItem(storageKey(state.id));try{await writeQueue;const {error}=await client.auth.signOut();if(error)throw error}catch(e){toast('Sign out failed: '+e.message)}};
 $('#mobile-nav').onclick=()=>$('.sidebar').classList.toggle('open');$('#new-trip').onclick=()=>addTripModal();
 $('#reset-demo').onclick=async()=>{if(!cloudUser)return;if(confirm('Delete all cloud trip metadata for your account? Remove attached documents first if you also want to delete their stored files.')){trips=[];await save();currentTrip=null;view='overview';render()}};
 for(const b of document.querySelectorAll('.nav'))b.onclick=()=>{view=b.dataset.view;currentTrip=null;$('.sidebar').classList.remove('open');render()};
@@ -240,7 +350,7 @@ function addTripModal(existing){const t=existing||{};modal(existing?'Edit trip':
   e.preventDefault();
   const form=e.currentTarget,values=Object.fromEntries(new FormData(form));
   if(values.end<values.start){toast('End date must be after start date');return}
-  if(!cloudUser||!client){toast('Sign in before saving your trip');return}
+  if(!state){toast('Sign in before saving your trip');return}
   const button=form.querySelector('button[type="submit"],button:not([type])');
   if(button){button.disabled=true;button.textContent='Saving…'}
   const previous=structuredClone(trips),previousTrip=currentTrip,previousLeg=currentLeg;
@@ -257,7 +367,7 @@ function addTripModal(existing){const t=existing||{};modal(existing?'Edit trip':
     if(button){button.disabled=false;button.textContent=existing?'Save changes':'Create trip'}
   }
 }}
-function legModal(t,existing,journey='outbound'){const l=existing||{};modal(existing?'Edit journey step':'Add journey step',`<form id="leg-form"><div class="input-wrap"><label>Journey section</label><select name="journey"><option value="outbound" ${(existing?journeyOf(t,l):journey)==='outbound'?'selected':''}>Outbound journey</option><option value="return" ${(existing?journeyOf(t,l):journey)==='return'?'selected':''}>Return journey</option></select></div><div class="input-wrap"><label>Transport type</label><select name="type">${['plane','bus','train','underground','car','walk','taxi','other'].map(k=>`<option value="${k}" ${l.type===k?'selected':''}>${k==='underground'?'Underground (Tube)':k==='car'?'Car (Driving)':k==='other'?'Other':k[0].toUpperCase()+k.slice(1)}</option>`).join('')}</select></div><div class="input-wrap"><label>Step title</label><input name="title" required maxlength="100" placeholder="e.g. National Express to Stansted" value="${escapeHTML(l.title||'')}"></div><div class="field-row"><div class="input-wrap"><label>From</label><input name="from" placeholder="Departure location" value="${escapeHTML(l.from||'')}"></div><div class="input-wrap"><label>To</label><input name="to" placeholder="Arrival location" value="${escapeHTML(l.to||'')}"></div></div><div class="field-row"><div class="input-wrap"><label>Date</label><input name="date" type="date" required value="${l.date||(journey==='return'?t.end:t.start)}"></div><div class="input-wrap"><label>Departure time</label><input name="time" type="time" value="${l.time||''}"></div></div><div class="input-wrap"><label>Arrival time (as shown locally)</label><input name="arrival" type="time" value="${l.arrival||''}"></div><div class="input-wrap"><label>Journey status</label><select name="travelStatus">${[['scheduled','Scheduled'],['delayed','Delayed'],['rescheduled','Rescheduled'],['cancelled','Cancelled'],['completed','Completed'],...(l.type==='plane'?[['landed','Landed']]:[])].map(([val,label])=>`<option value="${val}" ${l.travelStatus===val?'selected':''}>${label}</option>`).join('')}</select></div><div class="input-wrap"><label>Notes / references</label><textarea name="details" rows="3" placeholder="Platform, luggage, instructions, booking reference...">${escapeHTML(l.details||'')}</textarea></div><p class="helper">Changing the departure date updates its position on the timeline. Trip start and end dates automatically extend to include all steps; they never shorten automatically.</p><div class="form-actions"><button type="button" class="btn ghost" id="cancel">Cancel</button>${existing?'<button type="button" class="btn ghost" id="delete-leg" style="color:#bc574e">Delete</button>':''}<button class="btn primary">Save step</button></div></form>`);$('#cancel').onclick=closeModal;if(existing)$('#delete-leg').onclick=async()=>{if(confirm('Delete this journey step, including its stored documents?')){for(const doc of existing.documents){try{await deleteFile(doc.id)}catch(e){toast('Some stored files could not be deleted')}}t.legs=t.legs.filter(x=>x.id!==existing.id);currentLeg=null;save();closeModal();renderTrip()}};$('#leg-form').onsubmit=e=>{e.preventDefault();const v=Object.fromEntries(new FormData(e.target));if(existing)Object.assign(existing,v);else{const n={id:uid(),...v,tasks:[],documents:[]};t.legs.push(n);currentLeg=n.id}const datesExtended=expandTripDates(t);save();closeModal();tab='docs';renderTrip();toast(datesExtended?'Journey step saved · Trip dates extended':'Journey step saved')}}
+function legModal(t,existing,journey='outbound'){const l=existing||{};modal(existing?'Edit journey step':'Add journey step',`<form id="leg-form"><div class="input-wrap"><label>Journey section</label><select name="journey"><option value="outbound" ${(existing?journeyOf(t,l):journey)==='outbound'?'selected':''}>Outbound journey</option><option value="return" ${(existing?journeyOf(t,l):journey)==='return'?'selected':''}>Return journey</option></select></div><div class="input-wrap"><label>Transport type</label><select name="type">${['plane','bus','train','underground','car','walk','taxi','other'].map(k=>`<option value="${k}" ${l.type===k?'selected':''}>${k==='underground'?'Underground (Tube)':k==='car'?'Car (Driving)':k==='other'?'Other':k[0].toUpperCase()+k.slice(1)}</option>`).join('')}</select></div><div class="input-wrap"><label>Step title</label><input name="title" required maxlength="100" placeholder="e.g. National Express to Stansted" value="${escapeHTML(l.title||'')}"></div><div class="field-row"><div class="input-wrap"><label>From</label><input name="from" placeholder="Departure location" value="${escapeHTML(l.from||'')}"></div><div class="input-wrap"><label>To</label><input name="to" placeholder="Arrival location" value="${escapeHTML(l.to||'')}"></div></div><div class="field-row"><div class="input-wrap"><label>Date</label><input name="date" type="date" required value="${l.date||(journey==='return'?t.end:t.start)}"></div><div class="input-wrap"><label>Departure time</label><input name="time" type="time" value="${l.time||''}"></div></div><div class="input-wrap"><label>Arrival time (as shown locally)</label><input name="arrival" type="time" value="${l.arrival||''}"></div><div class="input-wrap"><label>Journey status</label><select name="travelStatus">${[['scheduled','Scheduled'],['delayed','Delayed'],['rescheduled','Rescheduled'],['cancelled','Cancelled'],['completed','Completed'],...(l.type==='plane'?[['landed','Landed']]:[])].map(([val,label])=>`<option value="${val}" ${l.travelStatus===val?'selected':''}>${label}</option>`).join('')}</select></div><div class="input-wrap"><label>Notes / references</label><textarea name="details" rows="3" placeholder="Platform, luggage, instructions, booking reference...">${escapeHTML(l.details||'')}</textarea></div><p class="helper">Changing the departure date updates its position on the timeline. Trip start and end dates automatically extend to include all steps; they never shorten automatically.</p><div class="form-actions"><button type="button" class="btn ghost" id="cancel">Cancel</button>${existing?'<button type="button" class="btn ghost" id="delete-leg" style="color:#bc574e">Delete</button>':''}<button class="btn primary">Save step</button></div></form>`);$('#cancel').onclick=closeModal;if(existing)$('#delete-leg').onclick=async()=>{if(existing.documents.length&&(!navigator.onLine||!verified||state.dirty))return toast('Connect to remove documents');if(confirm('Delete this journey step, including its stored documents?')){for(const doc of existing.documents){try{await deleteFile(doc.id)}catch(e){toast('Some stored files could not be deleted')}}t.legs=t.legs.filter(x=>x.id!==existing.id);currentLeg=null;save();closeModal();renderTrip()}};$('#leg-form').onsubmit=e=>{e.preventDefault();const v=Object.fromEntries(new FormData(e.target));if(existing)Object.assign(existing,v);else{const n={id:uid(),...v,tasks:[],documents:[]};t.legs.push(n);currentLeg=n.id}const datesExtended=expandTripDates(t);save();closeModal();tab='docs';renderTrip();toast(datesExtended?'Journey step saved · Trip dates extended':'Journey step saved')}}
 // A single view of the same per-step tasks used by each trip's Checklist tab.
 let checklistFilter='pending';
 function renderChecklist(){
@@ -352,7 +462,7 @@ function renderWallet(){
 const bucket='waymark-documents';
 const docLocation=id=>{for(const t of trips)for(const l of t.legs)for(const d of l.documents){if(d.id===id)return d}return null};
 async function deleteFile(id){const d=docLocation(id);if(!d?.path)return;const {error}=await client.storage.from(bucket).remove([d.path]);if(error)throw error}
-async function openFile(id){
+async function openFile(id){if(!navigator.onLine||!verified)return toast('Documents require a connection');
   // Open the tab during the user's tap, before awaiting a signed URL.
   // Mobile Safari blocks window.open() when called after asynchronous work.
   const d=docLocation(id);
@@ -371,7 +481,7 @@ async function openFile(id){
   }
 }
 $('#file-input').onchange=async e=>{
-  const target=fileTarget,file=e.target.files[0];e.target.value='';if(!file||!target||!cloudUser)return;
+  if(!navigator.onLine||!verified||state.dirty)return toast('Uploads require a connection');const target=fileTarget,file=e.target.files[0];e.target.value='';if(!file||!target||!cloudUser)return;
   const allowed=['application/pdf','image/png','image/jpeg','image/webp'];
   if(!allowed.includes(file.type)){toast('Use PDF, PNG, JPEG or WebP');return}
   if(file.size>15*1024*1024){toast('15 MB maximum');return}
@@ -383,9 +493,27 @@ $('#file-input').onchange=async e=>{
     const previous=old?.path;
     if(old)Object.assign(old,{name:file.name,size:file.size,type:file.type,path});
     else l.documents.push({id,name:file.name,size:file.size,type:file.type,path});
-    try{await save()}catch(e){if(old)old.path=previous;else l.documents=l.documents.filter(d=>d.id!==id);await client.storage.from(bucket).remove([path]);throw e}
+    await save();await writeQueue;if(state?.dirty)return toast('Document uploaded · metadata sync pending');
     if(previous){const {error:removeError}=await client.storage.from(bucket).remove([previous]);if(removeError)console.warn('Old file cleanup failed',removeError)}
     renderTrip();toast(old?'Private document replaced':'Private document uploaded')
   }catch(err){console.error(err);toast('Upload failed: '+err.message)}
 };
-boot();
+
+document.addEventListener('click',e=>{
+  if(e.target.closest('#add-doc,[data-replace-doc],[data-delete-doc],[data-open-doc]')&&(!navigator.onLine||!verified||state?.dirty)){
+    e.stopPropagation();toast('Connect and sync before managing files')
+  }
+},true)
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.register('/sw.js').then(()=>navigator.serviceWorker.ready).then(async()=>{
+    const cache=await caches.open('trip-shell-1')
+    ready=(await Promise.all(['/','/app.js','/config.js','/styles.css'].map(p=>cache.match(p)))).every(Boolean)
+    stateChip()
+  }).catch(()=>toast('Offline setup unavailable'))
+}
+restore()
+addEventListener('online',reconnect)
+addEventListener('offline',stateChip)
+addEventListener('pageshow',()=>{if(verified)sync()})
+setInterval(()=>{if(state?.dirty)reconnect()},30000)
+if(navigator.onLine)boot()
