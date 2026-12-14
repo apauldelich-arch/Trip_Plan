@@ -104,6 +104,11 @@ async function readCloud(id){
   if(error)throw error
   return data||{trips:[],updated_at:null}
 }
+// Postgres JSONB can return keys in a different order after a lost acknowledgement.
+function canonical(value){
+  return JSON.stringify(value,(_,v)=>v&&typeof v==='object'&&!Array.isArray(v)
+    ?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v)
+}
 async function sync(){
   const s=state
   if(!s||busy||!verified||!navigator.onLine||!s.dirty||s.remote)return
@@ -120,6 +125,12 @@ async function sync(){
       if(!data){
         const remote=await readCloud(s.id)
         if(s!==state)return
+        if(canonical(remote.trips)===canonical(snapshot)){
+          s.base=remote.updated_at
+          s.dirty=canonical(snapshot)!==canonical(trips)
+          persist()
+          continue
+        }
         s.remote=remote
         persist()
         break
